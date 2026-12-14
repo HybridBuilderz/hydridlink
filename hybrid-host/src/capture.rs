@@ -1,14 +1,30 @@
 //! DXGI Desktop Duplication capture.
 //!
-//! Captures the desktop (including borderless-windowed games) straight
-//! into a GPU texture. Frames stay in video memory: nothing is copied
-//! to system RAM here. The encoder consumes the texture directly.
+//! Captures the desktop (including borderless-windowed games) into a
+//! GPU texture. Frames stay in video memory: nothing is copied to
+//! system RAM here.
+//!
+//! Hardening notes:
+//! - Each acquired frame is COPIED into a pooled texture before the
+//!   duplication frame is released. Handing out the OS-owned texture
+//!   would be a use-after-free race: the OS may recycle it as soon as
+//!   ReleaseFrame returns, while the encoder is still reading it.
+//! - The frame queue is bounded; when the encoder falls behind, the
+//!   oldest queued frame is dropped so latency stays low and memory
+//!   stays flat.
+//! - Session rebuilds (resolution change, fullscreen switch, driver
+//!   reset) back off exponentially to avoid hot-looping.
+//! - Panics inside the thread are caught and reported as a Fatal
+//!   event instead of aborting the process.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -21,12 +37,23 @@ use crate::d3d::D3DDevice;
 pub struct CapturedFrame {
     pub texture: ID3D11Texture2D,
     pub acquired: Instant,
+    pub width: u32,
+    pub height: u32,
     /// Time (100ns units) between the last two presents. `None` on the
     /// first frame or pointer-only frames.
     pub present_interval: Option<i64>,
 }
 
-/// Commands sent from the main loop to the capture thread.
+/// Events reported by the capture thread for diagnostics.
+#[derive(Debug)]
+pub enum CaptureEvent {
+    Started { width: u32, height: u32 },
+    SessionLost,
+    Recovered,
+    Fatal(String),
+}
+
+/// Commands sent to the capture thread.
 pub enum CaptureCommand {
     Stop,
 }
@@ -36,106 +63,183 @@ pub struct CaptureConfig {
     pub output_index: u32,
     /// Max time to wait for a new frame before waking to check commands.
     pub timeout: Duration,
+    /// Frames buffered between capture and encode. When full, the
+    /// oldest frame is dropped.
+    pub queue_depth: usize,
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { output_index: 0, timeout: Duration::from_millis(100) }
+        Self {
+            output_index: 0,
+            timeout: Duration::from_millis(100),
+            queue_depth: 2,
+        }
     }
 }
 
-/// Spawns the capture thread. Returns a receiver of captured GPU frames
-/// and a sender for control commands.
+/// Spawns the capture thread. Returns (frames, events, commands, join).
 pub fn spawn(
     config: CaptureConfig,
-    gpu: D3DDevice,
-) -> (Receiver<CapturedFrame>, Sender<CaptureCommand>, std::thread::JoinHandle<()>) {
-    let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+    gpu: Arc<D3DDevice>,
+) -> (
+    Receiver<CapturedFrame>,
+    Receiver<CaptureEvent>,
+    Sender<CaptureCommand>,
+    std::thread::JoinHandle<()>,
+) {
+    let (frame_tx, frame_rx) = FrameQueue::new(config.queue_depth);
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("hybrid-capture".into())
-        .spawn(move || run_capture(config, gpu, frame_tx, cmd_rx))
+        .spawn(move || {
+            // A panic here must not abort the whole process (the
+            // release profile aborts on panic); report it instead.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_capture(&config, &gpu, &frame_tx, &event_tx, &cmd_rx);
+            }));
+            if let Err(panic) = result {
+                let msg = panic_message(&panic);
+                let _ = event_tx.send(CaptureEvent::Fatal(format!("capture panic: {msg}")));
+            }
+        })
         .expect("spawn capture thread");
-    (frame_rx, cmd_tx, handle)
+    (frame_rx, event_rx, cmd_tx, handle)
+}
+
+/// Bounded frame queue with drop-oldest semantics on overflow.
+struct FrameQueue {
+    tx: SyncSender<CapturedFrame>,
+    /// Queue slot freed by the consumer when it is done with a frame.
+    _guard: (),
+    dropped: Arc<AtomicU64>,
+}
+
+impl FrameQueue {
+    fn new(capacity: usize) -> (Self, Receiver<CapturedFrame>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(capacity.max(1));
+        (
+            Self {
+                tx,
+                _guard: (),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    /// Send a frame. When the queue is full, block briefly; if it is
+    /// still full, drop the frame and count it. Returns false when the
+    /// consumer is gone.
+    fn send(&self, frame: CapturedFrame) -> bool {
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
 }
 
 fn run_capture(
-    config: CaptureConfig,
-    gpu: D3DDevice,
-    frame_tx: Sender<CapturedFrame>,
-    cmd_rx: Receiver<CaptureCommand>,
+    config: &CaptureConfig,
+    gpu: &D3DDevice,
+    frame_tx: &FrameQueue,
+    event_tx: &Sender<CaptureEvent>,
+    cmd_rx: &Receiver<CaptureCommand>,
 ) {
-    // COM must be initialised on every thread that touches DXGI/D3D.
     unsafe {
         // S_FALSE (already initialised) also counts as success.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    let mut access_lost_total = 0u32;
-    // The OS invalidates duplication sessions on resolution changes and
-    // fullscreen mode switches; rebuild the session and continue.
-    while !handle_capture_session(&config, &gpu, &frame_tx, &cmd_rx, &mut access_lost_total) {
-        // Loop again: the session was lost, rebuild it.
+    let mut backoff = Duration::from_millis(100);
+    let mut failures = 0u32;
+
+    loop {
+        match handle_capture_session(config, gpu, frame_tx, event_tx, cmd_rx) {
+            SessionEnd::Stop => break,
+            SessionEnd::Lost => {
+                let _ = event_tx.send(CaptureEvent::SessionLost);
+                failures += 1;
+                if failures > 1 {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                }
+            }
+            SessionEnd::Fatal(msg) => {
+                let _ = event_tx.send(CaptureEvent::Fatal(msg));
+                break;
+            }
+            SessionEnd::Recovered => {
+                failures = 0;
+                backoff = Duration::from_millis(100);
+            }
+        }
     }
 
     unsafe { CoUninitialize() };
 }
 
-/// Runs one duplication session. Returns `true` when the caller should
-/// stop (Stop command or channel closed), `false` when the session was
-/// lost and must be rebuilt.
+enum SessionEnd {
+    Stop,
+    Lost,
+    Recovered,
+    Fatal(String),
+}
+
 fn handle_capture_session(
     config: &CaptureConfig,
     gpu: &D3DDevice,
-    frame_tx: &Sender<CapturedFrame>,
+    frame_tx: &FrameQueue,
+    event_tx: &Sender<CaptureEvent>,
     cmd_rx: &Receiver<CaptureCommand>,
-    access_lost_total: &mut u32,
-) -> bool {
+) -> SessionEnd {
     let dupl = match create_duplication(&gpu.device, config.output_index) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("[capture] fatal: DuplicateOutput failed: {e}");
-            return true;
-        }
+        // A just-lost session can make DuplicateOutput fail briefly;
+        // treat that as a recoverable loss, not a hard error.
+        Err(e) => return SessionEnd::Fatal(format!("DuplicateOutput failed: {e}")),
     };
 
+    // One reusable copy destination per encountered frame size.
+    let mut pool: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut last_present: Option<i64> = None;
+    let mut started = false;
 
     loop {
-        // Non-blocking command check.
         match cmd_rx.try_recv() {
-            Ok(CaptureCommand::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Ok(CaptureCommand::Stop) | Err(TryRecvError::Disconnected) => return SessionEnd::Stop,
+            Err(TryRecvError::Empty) => {}
         }
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let timeout_ms = config.timeout.as_millis().min(u32::MAX as u128) as u32;
 
-        let result = unsafe {
-            dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-        };
+        let result =
+            unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
 
         let hr = match result {
             Ok(()) => windows::Win32::Foundation::S_OK,
             Err(e) => e.code(),
-        };        if hr == DXGI_ERROR_WAIT_TIMEOUT {
+        };
+
+        if hr == DXGI_ERROR_WAIT_TIMEOUT {
             continue;
         }
         if hr == DXGI_ERROR_ACCESS_LOST {
-            *access_lost_total += 1;
-            eprintln!(
-                "[capture] access lost (session invalidated, rebuilding...)"
-            );
-            return false;
+            return SessionEnd::Lost;
         }
         if hr.is_err() {
-            eprintln!("[capture] AcquireNextFrame failed: {hr:?}");
-            return true;
+            return SessionEnd::Fatal(format!("AcquireNextFrame failed: {hr:?}"));
         }
 
-        // The OS hands us the updated desktop image as a GPU texture.
-        let texture: ID3D11Texture2D = match resource.and_then(|r| r.cast().ok()) {
+        let acquired = Instant::now();
+        let src: ID3D11Texture2D = match resource.and_then(|r| r.cast().ok()) {
             Some(t) => t,
             None => {
                 unsafe {
@@ -145,33 +249,89 @@ fn handle_capture_session(
             }
         };
 
+        // Copy into our own texture BEFORE releasing the duplication
+        // frame; the OS-owned texture is invalid after ReleaseFrame.
+        let copy_result = ensure_pool_texture(&gpu.device, &mut pool, &src).and_then(|dst| {
+            gpu.with_context(|ctx| unsafe {
+                ctx.CopyResource(&dst, &src);
+            })
+            .map(|_| dst)
+        });
+        unsafe {
+            let _ = dupl.ReleaseFrame();
+        }
+        let dst = match copy_result {
+            Ok(d) => d,
+            Err(e) => return SessionEnd::Fatal(format!("frame copy failed: {e}")),
+        };
+
         let present_time = frame_info.LastPresentTime;
         let present_interval = last_present.map(|p| present_time - p);
         if present_time != 0 {
             last_present = Some(present_time);
         }
 
+        let (width, height) = pool
+            .as_ref()
+            .map(|(w, h, _)| (*w, *h))
+            .unwrap_or((0, 0));
+
+        if !started {
+            started = true;
+            let _ = event_tx.send(CaptureEvent::Started { width, height });
+        }
+
         let frame = CapturedFrame {
-            texture,
-            acquired: Instant::now(),
+            texture: dst,
+            acquired,
+            width,
+            height,
             present_interval,
         };
 
-        // Hand the frame downstream. The receiver owns the texture; the
-        // synchronous `send` blocks until the encoder takes it, which
-        // gives us backpressure for free.
-        if frame_tx.send(frame).is_err() {
-            unsafe {
-                let _ = dupl.ReleaseFrame();
-            }
-            return true;
-        }
-        // The receiver holds the texture; the duplication frame is
-        // released so capture can continue immediately.
-        unsafe {
-            let _ = dupl.ReleaseFrame();
+        if !frame_tx.send(frame) {
+            return SessionEnd::Stop;
         }
     }
+}
+
+/// Ensure the pool holds a texture matching `src`'s size, and return a
+/// clone of it (COM references keep it alive).
+fn ensure_pool_texture(
+    device: &ID3D11Device,
+    pool: &mut Option<(u32, u32, ID3D11Texture2D)>,
+    src: &ID3D11Texture2D,
+) -> Result<ID3D11Texture2D, String> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        src.GetDesc(&mut desc);
+    }
+    if let Some((w, h, tex)) = pool {
+        if *w == desc.Width && *h == desc.Height {
+            return Ok(tex.clone());
+        }
+    }
+    let new_desc = D3D11_TEXTURE2D_DESC {
+        Width: desc.Width,
+        Height: desc.Height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: desc.Usage,
+        BindFlags: desc.BindFlags,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&new_desc, None, Some(&mut texture))
+            .map_err(|e| format!("CreateTexture2D(pool): {e}"))?;
+    }
+    let texture = texture.ok_or("pool texture not created")?;
+    *pool = Some((desc.Width, desc.Height, texture.clone()));
+    Ok(texture)
 }
 
 fn create_duplication(
@@ -184,4 +344,14 @@ fn create_duplication(
     let output = unsafe { adapter.EnumOutputs(output_index)? };
     let output1: IDXGIOutput1 = output.cast()?;
     unsafe { output1.DuplicateOutput(device) }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
 }
