@@ -3,6 +3,9 @@ name = "hybrid-host"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+openh264 = "0.9"
+
 [dependencies.windows]
 version = "0.58"
 features = [
@@ -12,4 +15,5 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D",
     "Win32_System_Com",
+    "Win32_System_Console",
 ]

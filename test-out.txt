@@ -1,0 +1,7 @@
+[main] starting pipeline (encoder: software/openh264)
+[main] target: 1920x1080 @ 60fps, 20000 kbps
+[main] press Ctrl+C to stop
+[stats] fps= 14.3 updated=   14 present_avg= 39.35ms capture_avg=292.36ms
+[encode] total=0.01 MB  avg=0.03 Mbps
+[stats] fps= 10.5 updated=   12 present_avg= 54.76ms capture_avg=202.31ms
+[encode] total=0.01 MB  avg=0.02 Mbps

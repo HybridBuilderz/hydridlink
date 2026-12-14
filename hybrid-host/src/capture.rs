@@ -8,17 +8,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11CreateDevice,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+use crate::d3d::D3DDevice;
 
 /// A captured frame handed downstream. The texture is GPU memory.
 pub struct CapturedFrame {
@@ -51,18 +48,20 @@ impl Default for CaptureConfig {
 /// and a sender for control commands.
 pub fn spawn(
     config: CaptureConfig,
+    gpu: D3DDevice,
 ) -> (Receiver<CapturedFrame>, Sender<CaptureCommand>, std::thread::JoinHandle<()>) {
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("hybrid-capture".into())
-        .spawn(move || run_capture(config, frame_tx, cmd_rx))
+        .spawn(move || run_capture(config, gpu, frame_tx, cmd_rx))
         .expect("spawn capture thread");
     (frame_rx, cmd_tx, handle)
 }
 
 fn run_capture(
     config: CaptureConfig,
+    gpu: D3DDevice,
     frame_tx: Sender<CapturedFrame>,
     cmd_rx: Receiver<CaptureCommand>,
 ) {
@@ -75,7 +74,7 @@ fn run_capture(
     let mut access_lost_total = 0u32;
     // The OS invalidates duplication sessions on resolution changes and
     // fullscreen mode switches; rebuild the session and continue.
-    while !handle_capture_session(&config, &frame_tx, &cmd_rx, &mut access_lost_total) {
+    while !handle_capture_session(&config, &gpu, &frame_tx, &cmd_rx, &mut access_lost_total) {
         // Loop again: the session was lost, rebuild it.
     }
 
@@ -87,18 +86,12 @@ fn run_capture(
 /// lost and must be rebuilt.
 fn handle_capture_session(
     config: &CaptureConfig,
+    gpu: &D3DDevice,
     frame_tx: &Sender<CapturedFrame>,
     cmd_rx: &Receiver<CaptureCommand>,
     access_lost_total: &mut u32,
 ) -> bool {
-    let (device, context) = match create_d3d11_device() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[capture] fatal: cannot create D3D11 device: {e}");
-            return true;
-        }
-    };
-    let dupl = match create_duplication(&device, config.output_index) {
+    let dupl = match create_duplication(&gpu.device, config.output_index) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[capture] fatal: DuplicateOutput failed: {e}");
@@ -164,47 +157,21 @@ fn handle_capture_session(
             present_interval,
         };
 
-        // Hand the frame downstream. The receiver owns the texture and
-        // must call `release` before the next AcquireNextFrame, which
-        // the synchronous `send` guarantees here (backpressure).
+        // Hand the frame downstream. The receiver owns the texture; the
+        // synchronous `send` blocks until the encoder takes it, which
+        // gives us backpressure for free.
         if frame_tx.send(frame).is_err() {
             unsafe {
                 let _ = dupl.ReleaseFrame();
             }
             return true;
         }
-        // The receiver has processed the frame synchronously; release
-        // the duplication frame now so capture can continue.
+        // The receiver holds the texture; the duplication frame is
+        // released so capture can continue immediately.
         unsafe {
             let _ = dupl.ReleaseFrame();
         }
-
-        let _ = context;
     }
-}
-
-fn create_d3d11_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-    }
-    Ok((
-        device.ok_or_else(|| windows::core::Error::new(
-            E_FAIL, "D3D11CreateDevice returned no device"))?,
-        context.ok_or_else(|| windows::core::Error::new(
-            E_FAIL, "D3D11CreateDevice returned no context"))?,
-    ))
 }
 
 fn create_duplication(
