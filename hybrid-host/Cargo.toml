@@ -2,12 +2,26 @@
 name = "hybrid-host"
 version = "0.1.0"
 edition = "2021"
+default-run = "hybrid-host"
+
+[[bin]]
+name = "hybrid-host"
+path = "src/host.rs"
+
+[[bin]]
+name = "software-baseline"
+path = "src/main.rs"
+required-features = ["software-baseline"]
+
+[features]
+software-baseline = ["dep:openh264", "dep:windows"]
 
 [dependencies]
-openh264 = "0.9"
+openh264 = { version = "0.9", optional = true }
 
 [dependencies.windows]
 version = "0.58"
+optional = true
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",

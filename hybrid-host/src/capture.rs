@@ -10,8 +10,7 @@
 //!   would be a use-after-free race: the OS may recycle it as soon as
 //!   ReleaseFrame returns, while the encoder is still reading it.
 //! - The frame queue is bounded; when the encoder falls behind, the
-//!   oldest queued frame is dropped so latency stays low and memory
-//!   stays flat.
+//!   incoming frame is dropped. Capture never waits for the encoder.
 //! - Session rebuilds (resolution change, fullscreen switch, driver
 //!   reset) back off exponentially to avoid hot-looping.
 //! - Panics inside the thread are caught and reported as a Fatal
@@ -35,7 +34,7 @@ use crate::d3d::D3DDevice;
 
 /// A captured frame handed downstream. The texture is GPU memory.
 pub struct CapturedFrame {
-    pub texture: ID3D11Texture2D,
+    pub texture: Arc<ID3D11Texture2D>,
     pub acquired: Instant,
     pub width: u32,
     pub height: u32,
@@ -64,7 +63,7 @@ pub struct CaptureConfig {
     /// Max time to wait for a new frame before waking to check commands.
     pub timeout: Duration,
     /// Frames buffered between capture and encode. When full, the
-    /// oldest frame is dropped.
+    /// incoming frame is dropped.
     pub queue_depth: usize,
 }
 
@@ -108,7 +107,7 @@ pub fn spawn(
     (frame_rx, event_rx, cmd_tx, handle)
 }
 
-/// Bounded frame queue with drop-oldest semantics on overflow.
+/// Bounded, non-blocking frame queue.
 struct FrameQueue {
     tx: SyncSender<CapturedFrame>,
     /// Queue slot freed by the consumer when it is done with a frame.
@@ -129,8 +128,7 @@ impl FrameQueue {
         )
     }
 
-    /// Send a frame. When the queue is full, block briefly; if it is
-    /// still full, drop the frame and count it. Returns false when the
+    /// Send a frame. When the queue is full, drop it. Returns false when the
     /// consumer is gone.
     fn send(&self, frame: CapturedFrame) -> bool {
         match self.tx.try_send(frame) {
@@ -205,8 +203,8 @@ fn handle_capture_session(
         Err(e) => return SessionEnd::Fatal(format!("DuplicateOutput failed: {e}")),
     };
 
-    // One reusable copy destination per encountered frame size.
-    let mut pool: Option<(u32, u32, ID3D11Texture2D)> = None;
+    // At most queue_depth waiting, one encoding and one being captured.
+    let mut pool = Vec::with_capacity(config.queue_depth.max(1) + 2);
     let mut last_present: Option<i64> = None;
     let mut started = false;
 
@@ -220,8 +218,7 @@ fn handle_capture_session(
         let mut resource: Option<IDXGIResource> = None;
         let timeout_ms = config.timeout.as_millis().min(u32::MAX as u128) as u32;
 
-        let result =
-            unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
+        let result = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
 
         let hr = match result {
             Ok(()) => windows::Win32::Foundation::S_OK,
@@ -253,7 +250,7 @@ fn handle_capture_session(
         // frame; the OS-owned texture is invalid after ReleaseFrame.
         let copy_result = ensure_pool_texture(&gpu.device, &mut pool, &src).and_then(|dst| {
             gpu.with_context(|ctx| unsafe {
-                ctx.CopyResource(&dst, &src);
+                ctx.CopyResource(dst.as_ref(), &src);
             })
             .map(|_| dst)
         });
@@ -271,10 +268,9 @@ fn handle_capture_session(
             last_present = Some(present_time);
         }
 
-        let (width, height) = pool
-            .as_ref()
-            .map(|(w, h, _)| (*w, *h))
-            .unwrap_or((0, 0));
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { dst.GetDesc(&mut desc) };
+        let (width, height) = (desc.Width, desc.Height);
 
         if !started {
             started = true;
@@ -295,21 +291,19 @@ fn handle_capture_session(
     }
 }
 
-/// Ensure the pool holds a texture matching `src`'s size, and return a
-/// clone of it (COM references keep it alive).
+/// Reuse a texture only once the frame receiver has released its lease.
 fn ensure_pool_texture(
     device: &ID3D11Device,
-    pool: &mut Option<(u32, u32, ID3D11Texture2D)>,
+    pool: &mut Vec<(u32, u32, Arc<ID3D11Texture2D>)>,
     src: &ID3D11Texture2D,
-) -> Result<ID3D11Texture2D, String> {
+) -> Result<Arc<ID3D11Texture2D>, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
         src.GetDesc(&mut desc);
     }
-    if let Some((w, h, tex)) = pool {
-        if *w == desc.Width && *h == desc.Height {
-            return Ok(tex.clone());
-        }
+    pool.retain(|(w, h, _)| *w == desc.Width && *h == desc.Height);
+    if let Some((_, _, tex)) = pool.iter().find(|(_, _, t)| Arc::strong_count(t) == 1) {
+        return Ok(Arc::clone(tex));
     }
     let new_desc = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
@@ -317,7 +311,10 @@ fn ensure_pool_texture(
         MipLevels: 1,
         ArraySize: 1,
         Format: desc.Format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: desc.Usage,
         BindFlags: desc.BindFlags,
         CPUAccessFlags: 0,
@@ -330,7 +327,8 @@ fn ensure_pool_texture(
             .map_err(|e| format!("CreateTexture2D(pool): {e}"))?;
     }
     let texture = texture.ok_or("pool texture not created")?;
-    *pool = Some((desc.Width, desc.Height, texture.clone()));
+    let texture = Arc::new(texture);
+    pool.push((desc.Width, desc.Height, Arc::clone(&texture)));
     Ok(texture)
 }
 

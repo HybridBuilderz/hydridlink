@@ -57,7 +57,10 @@ impl Downloader {
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_STAGING,
                     BindFlags: 0,
                     CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -75,7 +78,10 @@ impl Downloader {
                     staging.ok_or("staging texture not created")?,
                 ));
             }
-            guard.as_ref().map(|(_, _, t)| t.clone()).ok_or("no staging")?
+            guard
+                .as_ref()
+                .map(|(_, _, t)| t.clone())
+                .ok_or("no staging")?
         };
 
         let mut out = vec![0u8; desc.Width as usize * desc.Height as usize * 4];
@@ -100,7 +106,7 @@ impl Downloader {
                 ctx.Unmap(&staging, 0);
             }
             Ok(())
-        })?;
+        })??;
         Ok(out)
     }
 }

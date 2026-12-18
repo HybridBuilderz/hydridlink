@@ -115,7 +115,6 @@ fn main() {
             }
         }
     }
-    
 
     // Orderly shutdown: tell capture to stop, wait briefly, then exit.
     let _ = cmd_tx.send(CaptureCommand::Stop);
@@ -219,8 +218,10 @@ fn run_encoder(
                     cfg.width = frame.width & !1;
                     cfg.height = frame.height & !1;
                     if cfg.width == 0 || cfg.height == 0 {
-                        eprintln!("[encode] captured frame has invalid size {}x{}",
-                            frame.width, frame.height);
+                        eprintln!(
+                            "[encode] captured frame has invalid size {}x{}",
+                            frame.width, frame.height
+                        );
                         continue;
                     }
                     match SoftwareEncoder::new(&cfg) {
@@ -243,7 +244,12 @@ fn run_encoder(
 
                 let (_, _, encoder) = enc.as_mut().unwrap();
 
-                let bgra = match downloader.download_bgra(gpu, &frame.texture, frame.width, frame.height) {
+                let bgra = match downloader.download_bgra(
+                    gpu,
+                    &frame.texture,
+                    frame.width,
+                    frame.height,
+                ) {
                     Ok(b) => b,
                     Err(e) => {
                         eprintln!("[download] {e}");

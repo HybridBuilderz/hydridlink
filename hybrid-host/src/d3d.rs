@@ -5,11 +5,11 @@
 
 use std::sync::Mutex;
 
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 
 /// A D3D11 device and its immediate context, created once and shared
 /// by capture, download and (later) NVENC.
@@ -47,10 +47,7 @@ impl D3DDevice {
     /// Run `f` with the immediate context. Panics inside `f` poison the
     /// mutex; we recover from poisoning because the context itself is
     /// still perfectly usable.
-    pub fn with_context<T>(
-        &self,
-        f: impl FnOnce(&ID3D11DeviceContext) -> T,
-    ) -> Result<T, String> {
+    pub fn with_context<T>(&self, f: impl FnOnce(&ID3D11DeviceContext) -> T) -> Result<T, String> {
         match self.context.lock() {
             Ok(guard) => match guard.as_ref() {
                 Some(ctx) => Ok(f(ctx)),

@@ -4,9 +4,10 @@
 
 use std::time::Instant;
 
+use super::{EncodedPacket, EncoderConfig, FrameEncoder};
 use openh264::encoder::{Encoder, EncoderConfig as Oh264Config};
 use openh264::formats::BgraSliceU8;
-use openh264::OpenH264API;use super::{EncodedPacket, EncoderConfig, FrameEncoder};
+use openh264::OpenH264API;
 
 pub struct SoftwareEncoder {
     encoder: Encoder,
@@ -44,7 +45,10 @@ impl FrameEncoder for SoftwareEncoder {
             return Err(format!("frame too small: {} < {}", bgra.len(), expected));
         }
 
-        let source = openh264::formats::YUVBuffer::from_bgra8_source(BgraSliceU8::new(&bgra[..expected], (w, h)));
+        let source = openh264::formats::YUVBuffer::from_bgra8_source(BgraSliceU8::new(
+            &bgra[..expected],
+            (w, h),
+        ));
         let bitstream = self
             .encoder
             .encode(&source)
@@ -73,5 +77,27 @@ impl FrameEncoder for SoftwareEncoder {
 
     fn force_keyframe(&mut self) {
         self.encoder.force_intra_frame();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_baseline_emits_decodable_h264() {
+        let config = EncoderConfig {
+            width: 64,
+            height: 48,
+            ..EncoderConfig::default()
+        };
+        let mut encoder = SoftwareEncoder::new(&config).unwrap();
+        let packets = encoder
+            .encode_bgra(&vec![128; 64 * 48 * 4], Instant::now())
+            .unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        use openh264::formats::YUVSource;
+        let decoded = decoder.decode(&packets[0].data).unwrap().unwrap();
+        assert_eq!(decoded.dimensions(), (64, 48));
     }
 }

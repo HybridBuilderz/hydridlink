@@ -23,8 +23,10 @@ impl RateCounter {
         if let Some(p) = present_interval {
             self.present_ms = ema(self.present_ms, p as f32 / 10_000.0);
         }
-        self.capture_ms =
-            ema(self.capture_ms, capture_latency.as_secs_f64() as f32 * 1000.0);
+        self.capture_ms = ema(
+            self.capture_ms,
+            capture_latency.as_secs_f64() as f32 * 1000.0,
+        );
 
         let start = *self.window_start.get_or_insert_with(Instant::now);
         start.elapsed() >= Duration::from_secs(1)

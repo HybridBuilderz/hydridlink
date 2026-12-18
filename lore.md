@@ -14,13 +14,13 @@ The initial goal is to build a practical, low-cost prototype using
 existing hardware and a mobile 5G connection, then improve it as the
 business earns money.
 
-### Current phase decision (14 December 2026)
+### Current phase decision (15 December 2026)
 
-The first build runs entirely on the gaming PC: capture, NVENC encode
-and stream serving all happen on one machine. The laptop relay is
-postponed until the single-machine streaming pipeline is proven. A
-development machine (separate from the gaming PC) is used to write and
-compile the software; the gaming PC runs it.
+Build, run, and test the host on the gaming PC. Capture, NVENC encoding,
+and stream output all run there. Use loopback playback for local tests;
+the laptop is no longer part of the plan. Laptop relay and AMD encoder
+comparisons below are historical proposals. See `README.md` for the
+implemented video path and verification commands.
 
 ### Core principles
 
@@ -428,11 +428,11 @@ Avoid building every feature at once. Build a vertical slice and
 validate the hardest technical risks early.
 
 1.  **Local game streaming:** run a game on the GTX 1070 PC, capture it,
-    encode it and view it on the laptop over a local connection.
+    encode it and verify playback on that PC over loopback.
 2.  **Input return path:** send keyboard/mouse/controller input from the
-    laptop/client back to the game.
-3.  **Measure performance:** compare NVENC on the GTX 1070 with
-    laptop-side AMD encoding; measure latency, frame pacing, dropped
+    client back to the game.
+3.  **Measure performance:** compare the same scene with capture off and
+    with host-side NVENC enabled; measure latency, frame pacing, dropped
     frames, CPU/GPU use and network throughput.
 4.  **Remote connection:** test over the intended USB-tethered 5G
     connection, including loaded latency and reconnect behaviour.
@@ -469,7 +469,7 @@ These are not final decisions yet:
 -   Which games will be approved for the first prototype?
 -   What are the final customer prices and key durations?
 
-## 13. Current working recommendation
+## 13. Historical two-machine recommendation (superseded)
 
 Start with one customer, one gaming PC and one laptop. First prove a
 low-latency, two-way local stream.
